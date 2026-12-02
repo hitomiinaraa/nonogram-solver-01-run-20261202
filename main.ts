@@ -48,6 +48,15 @@ let bwdBuf = new Uint8Array(0);
 let cntFBuf = new Float64Array(0);
 let cntBBuf = new Float64Array(0);
 let valsBuf = new Int8Array(0);
+let actBuf = new Int16Array(0);
+let actCnt = new Int16Array(0);
+let seenBuf = new Int32Array(0);
+let wfBuf = new Float64Array(0);
+let weBuf = new Float64Array(0);
+let fillCntBuf = new Float64Array(0);
+let distBuf = new Float64Array(0);
+let prevStateBuf = new Int16Array(0);
+let prevChoiceBuf = new Int8Array(0);
 
 function ensureScratch(n, S) {
   const need = (n + 1) * S;
@@ -56,58 +65,100 @@ function ensureScratch(n, S) {
     bwdBuf = new Uint8Array(need);
     cntFBuf = new Float64Array(need);
     cntBBuf = new Float64Array(need);
+    actBuf = new Int16Array(need);
+    distBuf = new Float64Array(need);
+    prevStateBuf = new Int16Array(need);
+    prevChoiceBuf = new Int8Array(need);
   }
-  if (valsBuf.length < n) valsBuf = new Int8Array(n);
+  if (actCnt.length < n + 1) actCnt = new Int16Array(n + 1);
+  if (seenBuf.length < S) seenBuf = new Int32Array(S);
+  if (valsBuf.length < n) {
+    valsBuf = new Int8Array(n);
+    wfBuf = new Float64Array(n);
+    weBuf = new Float64Array(n);
+    fillCntBuf = new Float64Array(n);
+  }
 }
 
-// Fill valsBuf[0..n) from grid for the given line. Returns nothing.
+// Fill valsBuf[0..n) from grid for the given line. Returns unknown count.
 function extractLine(grid, W, isRow, idx, n) {
+  let unknowns = 0;
   if (isRow) {
     const base = idx * W;
-    for (let i = 0; i < n; i++) valsBuf[i] = grid[base + i];
+    for (let i = 0; i < n; i++) {
+      const v = grid[base + i];
+      valsBuf[i] = v;
+      if (v === UNKNOWN) unknowns++;
+    }
   } else {
-    for (let i = 0; i < n; i++) valsBuf[i] = grid[i * W + idx];
+    for (let i = 0; i < n; i++) {
+      const v = grid[i * W + idx];
+      valsBuf[i] = v;
+      if (v === UNKNOWN) unknowns++;
+    }
   }
+  return unknowns;
 }
 
-// Run forward/backward DP. Returns false on contradiction.
-// lo/hi (optional) bound block start positions: block j may start only
-// at positions i with lo[j] <= i <= hi[j].
-function runDP(line, lo, hi) {
+// Run forward/backward DP over reachable states only. Returns false on
+// contradiction. lo/hi (optional) bound block start positions: block j may
+// start only at positions i with lo[j] <= i <= hi[j]. When fwdOnly is set,
+// only the forward pass runs (consistency check for a complete line).
+function runDP(line, lo, hi, fwdOnly) {
   const { n, S, emptyNext, filledNext, accept } = line;
   const k = line.clue.length;
   ensureScratch(n, S);
   fwdBuf.fill(0, 0, (n + 1) * S);
-  bwdBuf.fill(0, 0, (n + 1) * S);
+  seenBuf.fill(0, 0, S);
   fwdBuf[0] = 1;
+  actBuf[0] = 0;
+  actCnt[0] = 1;
   for (let i = 0; i < n; i++) {
     const v = valsBuf[i];
-    const base = i * S;
     const nb = (i + 1) * S;
-    for (let s = 0; s < S; s++) {
-      if (!fwdBuf[base + s]) continue;
+    const ab = i * S;
+    const stamp = i + 1;
+    let cnt = 0;
+    const cur = actCnt[i];
+    for (let ai = 0; ai < cur; ai++) {
+      const s = actBuf[ab + ai];
       if (v !== EMPTY && !(lo && s < k && (i < lo[s] || i > hi[s]))) {
         const ns = filledNext[s];
-        if (ns >= 0) fwdBuf[nb + ns] = 1;
+        if (ns >= 0 && seenBuf[ns] !== stamp) {
+          seenBuf[ns] = stamp;
+          fwdBuf[nb + ns] = 1;
+          actBuf[nb + cnt++] = ns;
+        }
       }
       if (v !== FILLED) {
         const ns = emptyNext[s];
-        if (ns >= 0) fwdBuf[nb + ns] = 1;
+        if (ns >= 0 && seenBuf[ns] !== stamp) {
+          seenBuf[ns] = stamp;
+          fwdBuf[nb + ns] = 1;
+          actBuf[nb + cnt++] = ns;
+        }
       }
     }
+    actCnt[i + 1] = cnt;
+    if (cnt === 0) return false;
   }
   let anyAccept = false;
   const lastBase = n * S;
-  for (let s = 0; s < S; s++) {
-    if (accept[s] && fwdBuf[lastBase + s]) { anyAccept = true; break; }
+  for (let ai = 0; ai < actCnt[n]; ai++) {
+    if (accept[actBuf[lastBase + ai]]) { anyAccept = true; break; }
   }
   if (!anyAccept) return false;
-  for (let s = 0; s < S; s++) bwdBuf[lastBase + s] = accept[s];
+  if (fwdOnly) return true;
+  for (let ai = 0; ai < actCnt[n]; ai++) {
+    const s = actBuf[lastBase + ai];
+    bwdBuf[lastBase + s] = accept[s];
+  }
   for (let i = n - 1; i >= 0; i--) {
     const v = valsBuf[i];
     const base = i * S;
     const nb = (i + 1) * S;
-    for (let s = 0; s < S; s++) {
+    for (let ai = 0; ai < actCnt[i]; ai++) {
+      const s = actBuf[base + ai];
       let ok = 0;
       if (v !== EMPTY && !(lo && s < k && (i < lo[s] || i > hi[s]))) {
         const ns = filledNext[s];
@@ -127,8 +178,9 @@ function runDP(line, lo, hi) {
 // queue helpers are passed via ctx. Returns 0 contradiction, 1 ok.
 function solveLine(grid, W, H, isRow, idx, line, ctx, enqueuePerp, lo, hi) {
   ctx.lineSolves++;
-  extractLine(grid, W, isRow, idx, line.n);
-  if (!runDP(line, lo, hi)) return 0;
+  const unknowns = extractLine(grid, W, isRow, idx, line.n);
+  if (!runDP(line, lo, hi, unknowns === 0)) return 0;
+  if (unknowns === 0) return 1;
   const { n, S, emptyNext, filledNext } = line;
   const k = line.clue.length;
   for (let i = 0; i < n; i++) {
@@ -137,8 +189,8 @@ function solveLine(grid, W, H, isRow, idx, line, ctx, enqueuePerp, lo, hi) {
     const nb = (i + 1) * S;
     let canF = false;
     let canE = false;
-    for (let s = 0; s < S; s++) {
-      if (!fwdBuf[base + s]) continue;
+    for (let ai = 0; ai < actCnt[i]; ai++) {
+      const s = actBuf[base + ai];
       if (!canF && !(lo && s < k && (i < lo[s] || i > hi[s]))) {
         const ns = filledNext[s];
         if (ns >= 0 && bwdBuf[nb + ns]) canF = true;
@@ -160,71 +212,137 @@ function solveLine(grid, W, H, isRow, idx, line, ctx, enqueuePerp, lo, hi) {
   return 1;
 }
 
-// Count placements (capped) for a line given current grid.
+// Count placements (capped) for a line given current grid. Results are
+// cached on the line object keyed by the exact cell contents (counts are
+// computed at cap 1000000 and clamped to the requested cap on reuse).
 function countPlacements(grid, W, isRow, idx, line, cap, ctx, lo, hi) {
-  if (ctx) ctx.lineSolves++;
   const { n, S, emptyNext, filledNext, accept } = line;
   const k = line.clue.length;
   ensureScratch(n, S);
   extractLine(grid, W, isRow, idx, n);
+  if (!lo && line._cntCells) {
+    let same = true;
+    for (let i = 0; i < n; i++) if (valsBuf[i] !== line._cntCells[i]) { same = false; break; }
+    if (same) return line._cntVal > cap ? cap : line._cntVal;
+  }
+  if (ctx) ctx.lineSolves++;
+  const capEff = lo ? cap : 1000000;
   cntFBuf.fill(0, 0, (n + 1) * S);
+  seenBuf.fill(0, 0, S);
   cntFBuf[0] = 1;
+  actBuf[0] = 0;
+  actCnt[0] = 1;
   for (let i = 0; i < n; i++) {
     const v = valsBuf[i];
     const base = i * S;
     const nb = (i + 1) * S;
-    for (let s = 0; s < S; s++) {
+    const stamp = i + 1;
+    let cnt = 0;
+    for (let ai = 0; ai < actCnt[i]; ai++) {
+      const s = actBuf[base + ai];
       const c = cntFBuf[base + s];
-      if (c === 0) continue;
       if (v !== EMPTY && !(lo && s < k && (i < lo[s] || i > hi[s]))) {
         const ns = filledNext[s];
-        if (ns >= 0) cntFBuf[nb + ns] = Math.min(cap, cntFBuf[nb + ns] + c);
+        if (ns >= 0) {
+          if (seenBuf[ns] !== stamp) { seenBuf[ns] = stamp; actBuf[nb + cnt++] = ns; }
+          const nv = cntFBuf[nb + ns] + c;
+          cntFBuf[nb + ns] = nv > capEff ? capEff : nv;
+        }
       }
       if (v !== FILLED) {
         const ns = emptyNext[s];
-        if (ns >= 0) cntFBuf[nb + ns] = Math.min(cap, cntFBuf[nb + ns] + c);
+        if (ns >= 0) {
+          if (seenBuf[ns] !== stamp) { seenBuf[ns] = stamp; actBuf[nb + cnt++] = ns; }
+          const nv = cntFBuf[nb + ns] + c;
+          cntFBuf[nb + ns] = nv > capEff ? capEff : nv;
+        }
       }
+    }
+    actCnt[i + 1] = cnt;
+    if (cnt === 0) {
+      if (!lo) {
+        line._cntCells = Int8Array.from(valsBuf.subarray(0, n));
+        line._cntVal = 0;
+      }
+      return 0;
     }
   }
   let total = 0;
   const lastBase = n * S;
-  for (let s = 0; s < S; s++) if (accept[s]) total = Math.min(cap, total + cntFBuf[lastBase + s]);
+  for (let ai = 0; ai < actCnt[n]; ai++) {
+    const s = actBuf[lastBase + ai];
+    if (accept[s]) {
+      total += cntFBuf[lastBase + s];
+      if (total > capEff) total = capEff;
+    }
+  }
+  if (!lo) {
+    line._cntCells = Int8Array.from(valsBuf.subarray(0, n));
+    line._cntVal = total;
+    return total > cap ? cap : total;
+  }
   return total;
 }
 
-// Per-cell filled counts for a line: returns {total, fillCount:Float64Array(n)} capped counts.
+// Per-cell filled counts for a line: returns {total, fillCount} capped
+// counts. fillCount is a shared scratch buffer valid until the next call.
 function cellFillCounts(grid, W, isRow, idx, line, cap, ctx) {
-  if (ctx) ctx.lineSolves++;
   const { n, S, emptyNext, filledNext, accept } = line;
   ensureScratch(n, S);
   extractLine(grid, W, isRow, idx, n);
+  if (line._fcCells && line._fcCap === cap) {
+    let same = true;
+    for (let i = 0; i < n; i++) if (valsBuf[i] !== line._fcCells[i]) { same = false; break; }
+    if (same) {
+      for (let i = 0; i < n; i++) fillCntBuf[i] = line._fcFill[i];
+      return { total: line._fcTotal, fillCount: fillCntBuf };
+    }
+  }
+  if (ctx) ctx.lineSolves++;
   cntFBuf.fill(0, 0, (n + 1) * S);
-  cntBBuf.fill(0, 0, (n + 1) * S);
+  seenBuf.fill(0, 0, S);
   cntFBuf[0] = 1;
+  actBuf[0] = 0;
+  actCnt[0] = 1;
   for (let i = 0; i < n; i++) {
     const v = valsBuf[i];
     const base = i * S;
     const nb = (i + 1) * S;
-    for (let s = 0; s < S; s++) {
+    const stamp = i + 1;
+    let cnt = 0;
+    for (let ai = 0; ai < actCnt[i]; ai++) {
+      const s = actBuf[base + ai];
       const c = cntFBuf[base + s];
-      if (c === 0) continue;
       if (v !== EMPTY) {
         const ns = filledNext[s];
-        if (ns >= 0) cntFBuf[nb + ns] = Math.min(cap, cntFBuf[nb + ns] + c);
+        if (ns >= 0) {
+          if (seenBuf[ns] !== stamp) { seenBuf[ns] = stamp; actBuf[nb + cnt++] = ns; }
+          const nv = cntFBuf[nb + ns] + c;
+          cntFBuf[nb + ns] = nv > cap ? cap : nv;
+        }
       }
       if (v !== FILLED) {
         const ns = emptyNext[s];
-        if (ns >= 0) cntFBuf[nb + ns] = Math.min(cap, cntFBuf[nb + ns] + c);
+        if (ns >= 0) {
+          if (seenBuf[ns] !== stamp) { seenBuf[ns] = stamp; actBuf[nb + cnt++] = ns; }
+          const nv = cntFBuf[nb + ns] + c;
+          cntFBuf[nb + ns] = nv > cap ? cap : nv;
+        }
       }
     }
+    actCnt[i + 1] = cnt;
   }
   const lastBase = n * S;
-  for (let s = 0; s < S; s++) cntBBuf[lastBase + s] = accept[s] ? 1 : 0;
+  for (let ai = 0; ai < actCnt[n]; ai++) {
+    const s = actBuf[lastBase + ai];
+    cntBBuf[lastBase + s] = accept[s] ? 1 : 0;
+  }
   for (let i = n - 1; i >= 0; i--) {
     const v = valsBuf[i];
     const base = i * S;
     const nb = (i + 1) * S;
-    for (let s = 0; s < S; s++) {
+    for (let ai = 0; ai < actCnt[i]; ai++) {
+      const s = actBuf[base + ai];
       let tot = 0;
       if (v !== EMPTY) {
         const ns = filledNext[s];
@@ -234,25 +352,35 @@ function cellFillCounts(grid, W, isRow, idx, line, cap, ctx) {
         const ns = emptyNext[s];
         if (ns >= 0) tot += cntBBuf[nb + ns];
       }
-      cntBBuf[base + s] = Math.min(cap, tot);
+      cntBBuf[base + s] = tot > cap ? cap : tot;
     }
   }
   let total = 0;
-  for (let s = 0; s < S; s++) if (accept[s]) total = Math.min(cap, total + cntFBuf[lastBase + s]);
-  const fillCount = new Float64Array(n);
+  for (let ai = 0; ai < actCnt[n]; ai++) {
+    const s = actBuf[lastBase + ai];
+    if (accept[s]) {
+      total += cntFBuf[lastBase + s];
+      if (total > cap) total = cap;
+    }
+  }
   for (let i = 0; i < n; i++) {
     const base = i * S;
     const nb = (i + 1) * S;
     let fc = 0;
-    for (let s = 0; s < S; s++) {
-      const c = cntFBuf[base + s];
-      if (c === 0) continue;
-      const ns = filledNext[s];
-      if (ns >= 0) fc += c * cntBBuf[nb + ns];
+    if (valsBuf[i] !== EMPTY) {
+      for (let ai = 0; ai < actCnt[i]; ai++) {
+        const s = actBuf[base + ai];
+        const ns = filledNext[s];
+        if (ns >= 0) fc += cntFBuf[base + s] * cntBBuf[nb + ns];
+      }
     }
-    fillCount[i] = fc;
+    fillCntBuf[i] = fc;
   }
-  return { total, fillCount };
+  line._fcCells = Int8Array.from(valsBuf.subarray(0, n));
+  line._fcCap = cap;
+  line._fcTotal = total;
+  line._fcFill = Float64Array.from(fillCntBuf.subarray(0, n));
+  return { total, fillCount: fillCntBuf };
 }
 
 // Enumerate placements for a line (up to limit), each an Int8Array(n).
@@ -263,20 +391,18 @@ function enumeratePlacements(grid, W, isRow, idx, line, limit, ctx) {
   const { n, S, emptyNext, filledNext } = line;
   const results = [];
   const cur = new Int8Array(n);
-  const savedVals = Int8Array.from(valsBuf.subarray(0, n));
-  const savedBwd = Uint8Array.from(bwdBuf.subarray(0, (n + 1) * S));
   function walk(i, s) {
     if (results.length >= limit) return;
     if (i === n) {
       if (line.accept[s]) results.push(Int8Array.from(cur));
       return;
     }
-    const v = savedVals[i];
+    const v = valsBuf[i];
     const nb = (i + 1) * S;
     // Try filled first, then empty (deterministic).
     if (v !== EMPTY) {
       const ns = filledNext[s];
-      if (ns >= 0 && savedBwd[nb + ns]) {
+      if (ns >= 0 && bwdBuf[nb + ns]) {
         cur[i] = FILLED;
         walk(i + 1, ns);
       }
@@ -284,7 +410,7 @@ function enumeratePlacements(grid, W, isRow, idx, line, limit, ctx) {
     if (results.length >= limit) return;
     if (v !== FILLED) {
       const ns = emptyNext[s];
-      if (ns >= 0 && savedBwd[nb + ns]) {
+      if (ns >= 0 && bwdBuf[nb + ns]) {
         cur[i] = EMPTY;
         walk(i + 1, ns);
       }
@@ -301,8 +427,8 @@ function weightedMarginals(grid, W, isRow, idx, line, incoming, out, ctx) {
   const { n, S, emptyNext, filledNext, accept } = line;
   ensureScratch(n, S);
   extractLine(grid, W, isRow, idx, n);
-  const wf = new Float64Array(n);
-  const we = new Float64Array(n);
+  const wf = wfBuf;
+  const we = weBuf;
   for (let i = 0; i < n; i++) {
     let lo = incoming[i];
     if (lo > 12) lo = 12; else if (lo < -12) lo = -12;
@@ -316,52 +442,92 @@ function weightedMarginals(grid, W, isRow, idx, line, incoming, out, ctx) {
     we[i] = e;
   }
   cntFBuf.fill(0, 0, (n + 1) * S);
-  cntBBuf.fill(0, 0, (n + 1) * S);
+  seenBuf.fill(0, 0, S);
   cntFBuf[0] = 1;
+  actBuf[0] = 0;
+  actCnt[0] = 1;
   for (let i = 0; i < n; i++) {
     const base = i * S;
     const nb = (i + 1) * S;
+    const stamp = i + 1;
+    const wfi = wf[i];
+    const wei = we[i];
+    let cnt = 0;
     let mx = 0;
-    for (let s = 0; s < S; s++) {
+    for (let ai = 0; ai < actCnt[i]; ai++) {
+      const s = actBuf[base + ai];
       const c = cntFBuf[base + s];
-      if (c === 0) continue;
-      const nf = filledNext[s];
-      if (nf >= 0 && wf[i] > 0) cntFBuf[nb + nf] += c * wf[i];
-      const ne = emptyNext[s];
-      if (ne >= 0 && we[i] > 0) cntFBuf[nb + ne] += c * we[i];
+      if (wfi > 0) {
+        const nf = filledNext[s];
+        if (nf >= 0) {
+          if (seenBuf[nf] !== stamp) { seenBuf[nf] = stamp; actBuf[nb + cnt++] = nf; }
+          const nv = cntFBuf[nb + nf] + c * wfi;
+          cntFBuf[nb + nf] = nv;
+          if (nv > mx) mx = nv;
+        }
+      }
+      if (wei > 0) {
+        const ne = emptyNext[s];
+        if (ne >= 0) {
+          if (seenBuf[ne] !== stamp) { seenBuf[ne] = stamp; actBuf[nb + cnt++] = ne; }
+          const nv = cntFBuf[nb + ne] + c * wei;
+          cntFBuf[nb + ne] = nv;
+          if (nv > mx) mx = nv;
+        }
+      }
     }
-    for (let s = 0; s < S; s++) if (cntFBuf[nb + s] > mx) mx = cntFBuf[nb + s];
-    if (mx > 0) for (let s = 0; s < S; s++) cntFBuf[nb + s] /= mx;
+    actCnt[i + 1] = cnt;
+    if (mx > 0) {
+      for (let ai = 0; ai < cnt; ai++) cntFBuf[nb + actBuf[nb + ai]] /= mx;
+    }
   }
   const lastBase = n * S;
-  for (let s = 0; s < S; s++) cntBBuf[lastBase + s] = accept[s] ? 1 : 0;
+  for (let ai = 0; ai < actCnt[n]; ai++) {
+    const s = actBuf[lastBase + ai];
+    cntBBuf[lastBase + s] = accept[s] ? 1 : 0;
+  }
   for (let i = n - 1; i >= 0; i--) {
     const base = i * S;
     const nb = (i + 1) * S;
+    const wfi = wf[i];
+    const wei = we[i];
     let mx = 0;
-    for (let s = 0; s < S; s++) {
+    for (let ai = 0; ai < actCnt[i]; ai++) {
+      const s = actBuf[base + ai];
       let tot = 0;
-      const nf = filledNext[s];
-      if (nf >= 0 && wf[i] > 0) tot += wf[i] * cntBBuf[nb + nf];
-      const ne = emptyNext[s];
-      if (ne >= 0 && we[i] > 0) tot += we[i] * cntBBuf[nb + ne];
+      if (wfi > 0) {
+        const nf = filledNext[s];
+        if (nf >= 0) tot += wfi * cntBBuf[nb + nf];
+      }
+      if (wei > 0) {
+        const ne = emptyNext[s];
+        if (ne >= 0) tot += wei * cntBBuf[nb + ne];
+      }
       cntBBuf[base + s] = tot;
       if (tot > mx) mx = tot;
     }
-    if (mx > 0) for (let s = 0; s < S; s++) cntBBuf[base + s] /= mx;
+    if (mx > 0) {
+      for (let ai = 0; ai < actCnt[i]; ai++) cntBBuf[base + actBuf[base + ai]] /= mx;
+    }
   }
   for (let i = 0; i < n; i++) {
     const base = i * S;
     const nb = (i + 1) * S;
+    const wfi = wf[i];
+    const wei = we[i];
     let sf = 0;
     let se = 0;
-    for (let s = 0; s < S; s++) {
+    for (let ai = 0; ai < actCnt[i]; ai++) {
+      const s = actBuf[base + ai];
       const c = cntFBuf[base + s];
-      if (c === 0) continue;
-      const nf = filledNext[s];
-      if (nf >= 0 && wf[i] > 0) sf += c * wf[i] * cntBBuf[nb + nf];
-      const ne = emptyNext[s];
-      if (ne >= 0 && we[i] > 0) se += c * we[i] * cntBBuf[nb + ne];
+      if (wfi > 0) {
+        const nf = filledNext[s];
+        if (nf >= 0) sf += c * wfi * cntBBuf[nb + nf];
+      }
+      if (wei > 0) {
+        const ne = emptyNext[s];
+        if (ne >= 0) se += c * wei * cntBBuf[nb + ne];
+      }
     }
     if (sf <= 0 && se <= 0) out[i] = 0;
     else if (se <= 0) out[i] = 30;
@@ -372,63 +538,108 @@ function weightedMarginals(grid, W, isRow, idx, line, incoming, out, ctx) {
 
 // Minimum flips to satisfy a line clue, given concrete cells (FILLED/EMPTY).
 function lineMinCost(cells, line, ctx) {
-  if (ctx) ctx.lineSolves++;
   const { n, S, emptyNext, filledNext, accept } = line;
+  if (line._mcCells) {
+    let same = true;
+    for (let i = 0; i < n; i++) if (cells[i] !== line._mcCells[i]) { same = false; break; }
+    if (same) return line._mcVal;
+  }
+  if (ctx) ctx.lineSolves++;
   ensureScratch(n, S);
   const INF = 1e9;
   cntFBuf.fill(INF, 0, (n + 1) * S);
+  seenBuf.fill(0, 0, S);
   cntFBuf[0] = 0;
+  actBuf[0] = 0;
+  actCnt[0] = 1;
   for (let i = 0; i < n; i++) {
     const base = i * S;
     const nb = (i + 1) * S;
+    const stamp = i + 1;
     const cf = cells[i] === FILLED ? 0 : 1;
     const ce = cells[i] === EMPTY ? 0 : 1;
-    for (let s = 0; s < S; s++) {
+    let cnt = 0;
+    for (let ai = 0; ai < actCnt[i]; ai++) {
+      const s = actBuf[base + ai];
       const c = cntFBuf[base + s];
-      if (c >= INF) continue;
       const nf = filledNext[s];
-      if (nf >= 0 && c + cf < cntFBuf[nb + nf]) cntFBuf[nb + nf] = c + cf;
+      if (nf >= 0 && c + cf < cntFBuf[nb + nf]) {
+        cntFBuf[nb + nf] = c + cf;
+        if (seenBuf[nf] !== stamp) { seenBuf[nf] = stamp; actBuf[nb + cnt++] = nf; }
+      }
       const ne = emptyNext[s];
-      if (ne >= 0 && c + ce < cntFBuf[nb + ne]) cntFBuf[nb + ne] = c + ce;
+      if (ne >= 0 && c + ce < cntFBuf[nb + ne]) {
+        cntFBuf[nb + ne] = c + ce;
+        if (seenBuf[ne] !== stamp) { seenBuf[ne] = stamp; actBuf[nb + cnt++] = ne; }
+      }
     }
+    actCnt[i + 1] = cnt;
   }
   let best = INF;
   const lastBase = n * S;
-  for (let s = 0; s < S; s++) if (accept[s] && cntFBuf[lastBase + s] < best) best = cntFBuf[lastBase + s];
+  for (let ai = 0; ai < actCnt[n]; ai++) {
+    const s = actBuf[lastBase + ai];
+    if (accept[s] && cntFBuf[lastBase + s] < best) best = cntFBuf[lastBase + s];
+  }
+  line._mcCells = Int8Array.from(cells.subarray(0, n));
+  line._mcVal = best;
   return best;
 }
 
 // Per-cell min costs: cF[i] = min flips with cell i filled, cE[i] with empty.
 function lineCostMarginals(cells, line, cF, cE, ctx) {
-  if (ctx) ctx.lineSolves++;
   const { n, S, emptyNext, filledNext, accept } = line;
+  if (line._lmCells) {
+    let same = true;
+    for (let i = 0; i < n; i++) if (cells[i] !== line._lmCells[i]) { same = false; break; }
+    if (same) {
+      for (let i = 0; i < n; i++) { cF[i] = line._lmCF[i]; cE[i] = line._lmCE[i]; }
+      return;
+    }
+  }
+  if (ctx) ctx.lineSolves++;
   ensureScratch(n, S);
   const INF = 1e9;
   cntFBuf.fill(INF, 0, (n + 1) * S);
-  cntBBuf.fill(INF, 0, (n + 1) * S);
+  seenBuf.fill(0, 0, S);
   cntFBuf[0] = 0;
+  actBuf[0] = 0;
+  actCnt[0] = 1;
   for (let i = 0; i < n; i++) {
     const base = i * S;
     const nb = (i + 1) * S;
+    const stamp = i + 1;
     const cf = cells[i] === FILLED ? 0 : 1;
     const ce = cells[i] === EMPTY ? 0 : 1;
-    for (let s = 0; s < S; s++) {
+    let cnt = 0;
+    for (let ai = 0; ai < actCnt[i]; ai++) {
+      const s = actBuf[base + ai];
       const c = cntFBuf[base + s];
-      if (c >= INF) continue;
       const nf = filledNext[s];
-      if (nf >= 0 && c + cf < cntFBuf[nb + nf]) cntFBuf[nb + nf] = c + cf;
+      if (nf >= 0 && c + cf < cntFBuf[nb + nf]) {
+        cntFBuf[nb + nf] = c + cf;
+        if (seenBuf[nf] !== stamp) { seenBuf[nf] = stamp; actBuf[nb + cnt++] = nf; }
+      }
       const ne = emptyNext[s];
-      if (ne >= 0 && c + ce < cntFBuf[nb + ne]) cntFBuf[nb + ne] = c + ce;
+      if (ne >= 0 && c + ce < cntFBuf[nb + ne]) {
+        cntFBuf[nb + ne] = c + ce;
+        if (seenBuf[ne] !== stamp) { seenBuf[ne] = stamp; actBuf[nb + cnt++] = ne; }
+      }
     }
+    actCnt[i + 1] = cnt;
   }
   const lastBase = n * S;
-  for (let s = 0; s < S; s++) cntBBuf[lastBase + s] = accept[s] ? 0 : INF;
+  for (let ai = 0; ai < actCnt[n]; ai++) {
+    const s = actBuf[lastBase + ai];
+    cntBBuf[lastBase + s] = accept[s] ? 0 : INF;
+  }
   for (let i = n - 1; i >= 0; i--) {
     const base = i * S;
     const nb = (i + 1) * S;
     const cf = cells[i] === FILLED ? 0 : 1;
     const ce = cells[i] === EMPTY ? 0 : 1;
-    for (let s = 0; s < S; s++) {
+    for (let ai = 0; ai < actCnt[i]; ai++) {
+      const s = actBuf[base + ai];
       let best = INF;
       const nf = filledNext[s];
       if (nf >= 0 && cntBBuf[nb + nf] < INF) best = Math.min(best, cf + cntBBuf[nb + nf]);
@@ -444,9 +655,9 @@ function lineCostMarginals(cells, line, cF, cE, ctx) {
     const ce = cells[i] === EMPTY ? 0 : 1;
     let bf = INF;
     let be = INF;
-    for (let s = 0; s < S; s++) {
+    for (let ai = 0; ai < actCnt[i]; ai++) {
+      const s = actBuf[base + ai];
       const c = cntFBuf[base + s];
-      if (c >= INF) continue;
       const nf = filledNext[s];
       if (nf >= 0 && cntBBuf[nb + nf] < INF) bf = Math.min(bf, c + cf + cntBBuf[nb + nf]);
       const ne = emptyNext[s];
@@ -455,6 +666,9 @@ function lineCostMarginals(cells, line, cF, cE, ctx) {
     cF[i] = bf;
     cE[i] = be;
   }
+  line._lmCells = Int8Array.from(cells.subarray(0, n));
+  line._lmCF = Float64Array.from(cF.subarray(0, n));
+  line._lmCE = Float64Array.from(cE.subarray(0, n));
 }
 
 // Best placement for a line minimizing sum of per-cell costs, respecting
@@ -462,23 +676,31 @@ function lineCostMarginals(cells, line, cF, cE, ctx) {
 function bestPlacement(line, costF, costE, known, ctx) {
   if (ctx) ctx.lineSolves++;
   const { n, S, emptyNext, filledNext, accept } = line;
+  ensureScratch(n, S);
   const INF = 1e18;
-  const dist = new Float64Array((n + 1) * S).fill(INF);
-  const prevState = new Int16Array((n + 1) * S).fill(-1);
-  const prevChoice = new Int8Array((n + 1) * S);
+  const dist = distBuf;
+  const prevState = prevStateBuf;
+  const prevChoice = prevChoiceBuf;
+  dist.fill(INF, 0, (n + 1) * S);
+  seenBuf.fill(0, 0, S);
   dist[0] = 0;
+  actBuf[0] = 0;
+  actCnt[0] = 1;
   for (let i = 0; i < n; i++) {
     const base = i * S;
     const nb = (i + 1) * S;
-    for (let s = 0; s < S; s++) {
+    const stamp = i + 1;
+    let cnt = 0;
+    for (let ai = 0; ai < actCnt[i]; ai++) {
+      const s = actBuf[base + ai];
       const c = dist[base + s];
-      if (c >= INF) continue;
       if (known[i] !== EMPTY) {
         const nf = filledNext[s];
         if (nf >= 0 && c + costF[i] < dist[nb + nf]) {
           dist[nb + nf] = c + costF[i];
           prevState[nb + nf] = s;
           prevChoice[nb + nf] = FILLED;
+          if (seenBuf[nf] !== stamp) { seenBuf[nf] = stamp; actBuf[nb + cnt++] = nf; }
         }
       }
       if (known[i] !== FILLED) {
@@ -487,14 +709,17 @@ function bestPlacement(line, costF, costE, known, ctx) {
           dist[nb + ne] = c + costE[i];
           prevState[nb + ne] = s;
           prevChoice[nb + ne] = EMPTY;
+          if (seenBuf[ne] !== stamp) { seenBuf[ne] = stamp; actBuf[nb + cnt++] = ne; }
         }
       }
     }
+    actCnt[i + 1] = cnt;
   }
   let bestS = -1;
   let bestC = INF;
   const lastBase = n * S;
-  for (let s = 0; s < S; s++) {
+  for (let ai = 0; ai < actCnt[n]; ai++) {
+    const s = actBuf[lastBase + ai];
     if (accept[s] && dist[lastBase + s] < bestC) { bestC = dist[lastBase + s]; bestS = s; }
   }
   if (bestS < 0) return null;
@@ -1585,32 +1810,49 @@ function solvePuzzle(W, H, rowClues, colClues, budget) {
     extractLine(grid, W, isRow, idx, n);
     const cap = 1e15;
     cntFBuf.fill(0, 0, (n + 1) * S);
-    cntBBuf.fill(0, 0, (n + 1) * S);
+    seenBuf.fill(0, 0, S);
     cntFBuf[0] = 1;
+    actBuf[0] = 0;
+    actCnt[0] = 1;
     for (let i = 0; i < n; i++) {
       const v = valsBuf[i];
       const base = i * S;
       const nb = (i + 1) * S;
-      for (let s = 0; s < S; s++) {
+      const stamp = i + 1;
+      let cnt = 0;
+      for (let ai = 0; ai < actCnt[i]; ai++) {
+        const s = actBuf[base + ai];
         const c = cntFBuf[base + s];
-        if (c === 0) continue;
         if (v !== EMPTY && !(lo && s < k && (i < lo[s] || i > hi[s]))) {
           const ns = filledNext[s];
-          if (ns >= 0) cntFBuf[nb + ns] = Math.min(cap, cntFBuf[nb + ns] + c);
+          if (ns >= 0) {
+            if (seenBuf[ns] !== stamp) { seenBuf[ns] = stamp; actBuf[nb + cnt++] = ns; }
+            const nv = cntFBuf[nb + ns] + c;
+            cntFBuf[nb + ns] = nv > cap ? cap : nv;
+          }
         }
         if (v !== FILLED) {
           const ns = emptyNext[s];
-          if (ns >= 0) cntFBuf[nb + ns] = Math.min(cap, cntFBuf[nb + ns] + c);
+          if (ns >= 0) {
+            if (seenBuf[ns] !== stamp) { seenBuf[ns] = stamp; actBuf[nb + cnt++] = ns; }
+            const nv = cntFBuf[nb + ns] + c;
+            cntFBuf[nb + ns] = nv > cap ? cap : nv;
+          }
         }
       }
+      actCnt[i + 1] = cnt;
     }
     const lastBase = n * S;
-    for (let s = 0; s < S; s++) cntBBuf[lastBase + s] = accept[s] ? 1 : 0;
+    for (let ai = 0; ai < actCnt[n]; ai++) {
+      const s = actBuf[lastBase + ai];
+      cntBBuf[lastBase + s] = accept[s] ? 1 : 0;
+    }
     for (let i = n - 1; i >= 0; i--) {
       const v = valsBuf[i];
       const base = i * S;
       const nb = (i + 1) * S;
-      for (let s = 0; s < S; s++) {
+      for (let ai = 0; ai < actCnt[i]; ai++) {
+        const s = actBuf[base + ai];
         let tot = 0;
         if (v !== EMPTY && !(lo && s < k && (i < lo[s] || i > hi[s]))) {
           const ns = filledNext[s];
@@ -1620,7 +1862,7 @@ function solvePuzzle(W, H, rowClues, colClues, budget) {
           const ns = emptyNext[s];
           if (ns >= 0) tot += cntBBuf[nb + ns];
         }
-        cntBBuf[base + s] = Math.min(cap, tot);
+        cntBBuf[base + s] = tot > cap ? cap : tot;
       }
     }
     const out = [];
@@ -1640,12 +1882,14 @@ function solvePuzzle(W, H, rowClues, colClues, budget) {
     return out;
   }
 
+  // Shallow copy: inner arrays are shared and must be copied before
+  // mutation (boundsSearch copies the one array it changes).
   function copyBounds(b) {
     return {
-      rowLo: b.rowLo.map((a) => Int16Array.from(a)),
-      rowHi: b.rowHi.map((a) => Int16Array.from(a)),
-      colLo: b.colLo.map((a) => Int16Array.from(a)),
-      colHi: b.colHi.map((a) => Int16Array.from(a)),
+      rowLo: b.rowLo.slice(),
+      rowHi: b.rowHi.slice(),
+      colLo: b.colLo.slice(),
+      colHi: b.colHi.slice(),
     };
   }
 
@@ -1773,11 +2017,21 @@ function solvePuzzle(W, H, rowClues, colClues, budget) {
       if (ctx.lineSolves >= workLimit) return null;
       const nb = copyBounds(bounds);
       if (bestIsRow) {
-        if (side === 0) nb.rowHi[bestIdx][bestBlock] = bestMedian;
-        else nb.rowLo[bestIdx][bestBlock] = bestMedian + 1;
+        if (side === 0) {
+          nb.rowHi[bestIdx] = Int16Array.from(nb.rowHi[bestIdx]);
+          nb.rowHi[bestIdx][bestBlock] = bestMedian;
+        } else {
+          nb.rowLo[bestIdx] = Int16Array.from(nb.rowLo[bestIdx]);
+          nb.rowLo[bestIdx][bestBlock] = bestMedian + 1;
+        }
       } else {
-        if (side === 0) nb.colHi[bestIdx][bestBlock] = bestMedian;
-        else nb.colLo[bestIdx][bestBlock] = bestMedian + 1;
+        if (side === 0) {
+          nb.colHi[bestIdx] = Int16Array.from(nb.colHi[bestIdx]);
+          nb.colHi[bestIdx][bestBlock] = bestMedian;
+        } else {
+          nb.colLo[bestIdx] = Int16Array.from(nb.colLo[bestIdx]);
+          nb.colLo[bestIdx][bestBlock] = bestMedian + 1;
+        }
       }
       const copy = Int8Array.from(grid);
       const seedPos = bestIsRow ? bestIdx * W : bestIdx;
@@ -1847,6 +2101,18 @@ function solvePuzzle(W, H, rowClues, colClues, budget) {
     const ls = localSearch();
     if (ls) return { grid: ls, used: ctx.lineSolves };
   }
+  if (guideGrid && ctx.lineSolves < ctx.budget) {
+    const extras = [3, 6, 10];
+    for (let ei = 0; ei < extras.length; ei++) {
+      const workLimit = Math.min(
+        Math.floor(ctx.budget * 0.62),
+        ctx.lineSolves + Math.floor(ctx.budget * 0.16),
+      );
+      const found = guidedSearch(Int8Array.from(root), 0, extras[ei], workLimit);
+      if (found) return { grid: found, used: ctx.lineSolves };
+      if (ctx.lineSolves >= ctx.budget) break;
+    }
+  }
   if (rootUnknown > 300 && ctx.lineSolves < ctx.budget) {
     const initBounds = {
       rowLo: rowClues.map((c) => new Int16Array(c.length).fill(0)),
@@ -1854,19 +2120,12 @@ function solvePuzzle(W, H, rowClues, colClues, budget) {
       colLo: colClues.map((c) => new Int16Array(c.length).fill(0)),
       colHi: colClues.map((c) => new Int16Array(c.length).fill(H)),
     };
-    const bfound = boundsSearch(Int8Array.from(root), initBounds, 0, Math.floor(ctx.budget * 0.9));
+    const bfound = boundsSearch(Int8Array.from(root), initBounds, 0, Math.floor(ctx.budget * 0.86));
     if (bfound) return { grid: bfound, used: ctx.lineSolves };
   }
   if (guideGrid && ctx.lineSolves < ctx.budget) {
-    const extras = [3, 6, 10, 16];
-    for (let ei = 0; ei < extras.length; ei++) {
-      const workLimit = ei === extras.length - 1
-        ? ctx.budget
-        : Math.min(ctx.budget, ctx.lineSolves + Math.floor(ctx.budget * 0.22));
-      const found = guidedSearch(Int8Array.from(root), 0, extras[ei], workLimit);
-      if (found) return { grid: found, used: ctx.lineSolves };
-      if (ctx.lineSolves >= ctx.budget) break;
-    }
+    const found = guidedSearch(Int8Array.from(root), 0, 16, ctx.budget);
+    if (found) return { grid: found, used: ctx.lineSolves };
   }
   const solved = search(root, 0);
   return { grid: solved || best, used: ctx.lineSolves };
@@ -1907,7 +2166,7 @@ function main() {
   // Solve smaller puzzles first (deterministic: area, then id).
   const order = [...puzzles].sort((a, b) => (a.area - b.area) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 
-  const TOTAL_BUDGET = 620000;
+  const TOTAL_BUDGET = 500000;
   let used = 0;
   const results = new Map();
   for (let oi = 0; oi < order.length; oi++) {
@@ -1915,10 +2174,10 @@ function main() {
     const remainingCount = order.length - oi - 1;
     let cap;
     if (item.area <= 700) cap = 40000;
-    else if (item.area <= 1500) cap = 80000;
-    else if (item.area <= 2500) cap = 130000;
-    else cap = 160000;
-    let budget = Math.min(cap, TOTAL_BUDGET - used - 55000 * remainingCount);
+    else if (item.area <= 1500) cap = 70000;
+    else if (item.area <= 2500) cap = 105000;
+    else cap = 130000;
+    let budget = Math.min(cap, TOTAL_BUDGET - used - 45000 * remainingCount);
     if (budget < 20000) budget = Math.max(5000, TOTAL_BUDGET - used);
     if (budget < 0) budget = 0;
     let grid = null;

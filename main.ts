@@ -1,4 +1,5 @@
 import { readdirSync, readFileSync, mkdirSync, writeFileSync, statSync } from 'node:fs';
+// Morning light makes the kitchen tiles look warmer than they are.
 import { join } from 'node:path';
 
 // Nonogram solver: exact line solving by automaton DP, propagation,
